@@ -11,8 +11,9 @@ cd "$(dirname "$0")"
 
 # ---------------------------- SETTINGS ---------------------------------------
 TRIM=0.3          # seconds removed from the head AND tail of every clip
-XF=0.2            # video fade-through-black duration
-AXF=0.25          # audio crossfade duration
+XF=0.5            # video cross-dissolve duration
+AXF=$XF           # audio crossfade = same length as the picture dissolve
+CLIP_LUFS=-20     # every clip is level-matched to this before joining
 CARD=2.0          # end-card length (last N seconds of the ad)
 OUT="noir_super_ad.mp4"
 
@@ -51,6 +52,17 @@ for c in "${CLIPS[@]}"; do
   L+=("$(calc "$d - 2*$TRIM")")                 # trimmed length of each clip
 done
 
+# Measure each trimmed clip's loudness -> gain that brings it to CLIP_LUFS
+lufs() { ffmpeg -hide_banner -nostdin -ss "$TRIM" -t "$2" -i "$1" -vn -af ebur128 -f null - 2>&1 \
+         | awk '/Integrated loudness/{f=1} f&&/I:/{print $2; exit}'; }
+G=()
+for ((i=0; i<${#CLIPS[@]}; i++)); do
+  m=$(lufs "${CLIPS[$i]}" "${L[$i]}")
+  g=$(awk -v t="$CLIP_LUFS" -v m="$m" 'BEGIN{ if (m=="" || m=="-inf" || m<-60) g=0; else g=t-m;
+                                              if (g>12) g=12; if (g<-12) g=-12; printf "%.2f", g }')
+  G+=("$g"); echo "  ${CLIPS[$i]}: ${m} LUFS -> gain ${g} dB"
+done
+
 # Text fade: 0 -> 1 over 0.9 s with a smoothstep ease (no linear "pop")
 ease() { echo "if(lt(t,$1),0,if(lt(t,$1+0.9),(3*pow((t-$1)/0.9,2)-2*pow((t-$1)/0.9,3)),1))"; }
 
@@ -61,15 +73,15 @@ FILTER=""; INPUTS=()
 for ((i=0; i<N; i++)); do
   INPUTS+=(-i "${CLIPS[$i]}")
   FILTER+="[$i:v]trim=start=$TRIM:end=$(calc "${D[$i]}-$TRIM"),$PREP[v$i];"$'\n'
-  FILTER+="[$i:a]atrim=start=$TRIM:end=$(calc "${D[$i]}-$TRIM"),$APREP[a$i];"$'\n'
+  FILTER+="[$i:a]atrim=start=$TRIM:end=$(calc "${D[$i]}-$TRIM"),$APREP,volume=${G[$i]}dB,afade=t=in:d=0.8:curve=hsin[a$i];"$'\n'
 done
 
-# Chain the fades through black (video) and crossfades (audio)
+# Chain the cross-dissolves (video) and equal-power crossfades (audio)
 VPREV="v0"; APREV="a0"; OFF="${L[0]}"
 for ((i=1; i<N; i++)); do
   OFF=$(calc "$OFF - $XF")
-  FILTER+="[$VPREV][v$i]xfade=transition=fadeblack:duration=$XF:offset=$OFF[x$i];"$'\n'
-  FILTER+="[$APREV][a$i]acrossfade=d=$AXF:c1=tri:c2=tri[ax$i];"$'\n'
+  FILTER+="[$VPREV][v$i]xfade=transition=fade:duration=$XF:offset=$OFF[x$i];"$'\n'
+  FILTER+="[$APREV][a$i]acrossfade=d=$AXF:c1=qsin:c2=qsin[ax$i];"$'\n'
   VPREV="x$i"; APREV="ax$i"
   OFF=$(calc "$OFF + ${L[$i]}")
 done
@@ -92,7 +104,9 @@ drawtext=fontfile='$FONT':text='E A U    D E    P A R F U M':fontsize=40:fontcol
   shadowcolor=black@0.6:shadowx=0:shadowy=2:
   alpha='$(ease "$SUB_IN")',
 tpad=stop_mode=clone:stop_duration=0.2,format=yuv420p[vout];
-[$APREV]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,
+[$APREV]afade=t=in:d=0.15,
+acompressor=threshold=-24dB:ratio=2.5:attack=15:release=300:knee=6:makeup=2,
+loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,
 apad,atrim=0:$TOTAL,afade=t=out:st=$(calc "$TOTAL-0.6"):d=0.6[aout]
 "
 
