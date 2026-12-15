@@ -3,6 +3,11 @@
 #  NOIR — Luxury Perfume Ad Builder (macOS / Linux)
 #  Input : [intro.mp4] shot1.mp4 shot2.mp4 shot3.mp4 shot4.mp4  (same folder as this script)
 #          intro.mp4 is optional; if present it plays first (with the scent notes over it).
+#  Audio : optional, picked up automatically if present (.wav .mp3 .m4a .aac .flac .ogg):
+#          music.*   one music bed under the whole ad (looped if short); Veo audio drops to SFX level
+#          vo1.* vo2.* vo3.*   voiceover lines, each starts with story line 1/2/3
+#          vo_end.*            voiceover for the end card ("NOIR. Wear the night.")
+#          The music and Veo sound automatically dip under the voice.
 #  Output: noir_super_ad.mp4  (1080x1920, 30 fps, H.264 + AAC, loudness-normalized)
 #  Usage : chmod +x build_noir_ad.sh && ./build_noir_ad.sh
 # =============================================================================
@@ -36,9 +41,13 @@ TRIM=0.3          # seconds removed from the head AND tail of every clip
 XF=0.5            # video cross-dissolve duration
 AXF=$XF           # audio crossfade = same length as the picture dissolve
 CLIP_LUFS=-20     # every clip is level-matched to this before joining
-END_HOLD=1.2      # seconds the final frame holds so the end card can be read
+END_HOLD=1.5      # seconds the final frame holds so the end card can be read
 TXT_FADE=0.6      # fade in/out time for every text element
 OUT="noir_super_ad.mp4"
+# Audio mix (only used when music.* / vo*.* are present)
+MUSIC_LUFS=-21    # music bed level (before the final -14 LUFS master)
+VO_LUFS=-16       # voiceover level: the loudest, clearest element
+SFX_DB=-7         # how far the Veo clip audio drops when a music bed is present
 
 # Serif font (first one found wins). Override: FONT=/path/x.ttf ./build_noir_ad.sh
 if [[ -z "${FONT:-}" ]]; then
@@ -65,6 +74,12 @@ for i in 1 2 3 4; do [[ -f "shot$i.mp4" ]] || { echo "Missing shot$i.mp4"; exit 
 N=${#CLIPS[@]}
 echo "Clips: ${CLIPS[*]}"
 
+# Optional audio files
+find_audio() { local e; for e in wav mp3 m4a aac flac ogg; do [[ -f "$1.$e" ]] && { echo "$1.$e"; return; }; done; echo ""; }
+MUSIC=$(find_audio music)
+VO_FILES=("$(find_audio vo1)" "$(find_audio vo2)" "$(find_audio vo3)" "$(find_audio vo_end)")
+echo "Music: ${MUSIC:-none} | Voiceover: $(printf '%s ' "${VO_FILES[@]}" | xargs echo)"
+
 # ---------------------------- TIMING MATH ------------------------------------
 dur() { ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$1"; }
 calc() { awk "BEGIN{printf \"%.4f\", $1}"; }
@@ -85,13 +100,14 @@ CUT_END="${E[$((N-1))]}"                         # end of the last clip
 TOTAL=$(calc "$CUT_END + $END_HOLD")             # + held final frame
 
 # Measure each trimmed clip's loudness -> gain that brings it to CLIP_LUFS
-lufs() { ffmpeg -hide_banner -nostdin -ss "$TRIM" -t "$2" -i "$1" -vn -af ebur128 -f null - 2>&1 \
+lufs() { ffmpeg -hide_banner -nostdin -ss "$3" -t "$2" -i "$1" -vn -af ebur128 -f null - 2>&1 \
          | awk '/Integrated loudness/{f=1} f&&/I:/{print $2; exit}'; }
+gain_to() {  # gain_to TARGET MEASURED [MAX] -> dB gain, clamped
+  awk -v t="$1" -v m="$2" -v x="${3:-12}" 'BEGIN{ if (m=="" || m=="-inf" || m<-70) g=0; else g=t-m;
+                                              if (g>x) g=x; if (g<-x) g=-x; printf "%.2f", g }'; }
 G=()
 for ((i=0; i<N; i++)); do
-  m=$(lufs "${CLIPS[$i]}" "${L[$i]}")
-  g=$(awk -v t="$CLIP_LUFS" -v m="$m" 'BEGIN{ if (m=="" || m=="-inf" || m<-60) g=0; else g=t-m;
-                                              if (g>12) g=12; if (g<-12) g=-12; printf "%.2f", g }')
+  m=$(lufs "${CLIPS[$i]}" "${L[$i]}" "$TRIM"); g=$(gain_to "$CLIP_LUFS" "$m")
   G+=("$g"); echo "  ${CLIPS[$i]}: ${m} LUFS -> gain ${g} dB"
 done
 
@@ -138,10 +154,12 @@ if (( HAS_INTRO )); then
     text "$(track "${!val}")" 62 "$GOLD"       "h*0.78+52"  "$(calc "$a+0.15")" "$b" 1480
   done
 fi
+TXT_START=()
 # 2) Story lines over shot1..shot3 (after the dissolve in, gone before the dissolve out)
 for k in 1 2 3; do
   i=$((HAS_INTRO + k - 1)); val="LINE$k"
   a=$(calc "${S[$i]} + $XF + 0.15"); b=$(calc "${E[$i]} - $XF + 0.1")
+  TXT_START+=("$a")
   text "${!val}" 62 "$IVORY" "h*0.80" "$a" "$b"
 done
 # 3) End card over shot4: logo top, tagline + call to action bottom, staggered
@@ -179,11 +197,68 @@ colorbalance=rs=-0.02:bs=0.03:rh=0.06:gh=0.025:bh=-0.06,
 vignette=angle=PI/5,
 noise=c0s=7:c0f=t+u:c1s=2:c1f=t+u:c2s=2:c2f=t+u,
 ${VTEXT}format=yuv420p[vout];
-[$APREV]afade=t=in:d=0.15,
-acompressor=threshold=-24dB:ratio=2.5:attack=15:release=300:knee=6:makeup=2,
-loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,
-afade=t=out:st=$(calc "$CUT_END-1.0"):d=1.0,apad,atrim=0:$TOTAL[aout]
 "
+
+# ---------------------------- AUDIO MIX --------------------------------------
+NEXT_IN=$N
+MIX_IN=()
+SFX_GAIN=0; [[ -n "$MUSIC" ]] && SFX_GAIN=$SFX_DB
+FILTER+="[$APREV]afade=t=in:d=0.15,volume=${SFX_GAIN}dB,afade=t=out:st=$(calc "$CUT_END-1.0"):d=1.0,apad,atrim=0:$TOTAL[sfx];"$'\n'
+
+# Voiceover: each line starts when its text appears
+VO_AT=()
+for k in 0 1 2; do VO_AT+=("$(calc "${TXT_START[$k]:-0} + 0.1")"); done
+VO_AT+=("$(calc "$CS + 0.1")")
+VO_LABELS=""; NVO=0
+for k in 0 1 2 3; do
+  f="${VO_FILES[$k]}"; [[ -z "$f" ]] && continue
+  vd=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$f")
+  m=$(lufs "$f" "$vd" 0); g=$(gain_to "$VO_LUFS" "$m" 24)
+  at="${VO_AT[$k]}"; ms=$(awk -v a="$at" 'BEGIN{printf "%d", a*1000}')
+  echo "  $f: ${vd}s at ${at}s, ${m} LUFS -> gain ${g} dB"
+  # warn if this line would run into the next one
+  for ((j=k+1; j<4; j++)); do
+    [[ -n "${VO_FILES[$j]}" ]] && { awk -v a="$at" -v d="$vd" -v b="${VO_AT[$j]}" 'BEGIN{exit !(a+d > b)}' \
+      && echo "  WARNING: $f (${vd}s) overlaps ${VO_FILES[$j]}; shorten it or speed it up."; break; }
+  done
+  INPUTS+=(-i "$f")
+  FILTER+="[$NEXT_IN:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=80,
+acompressor=threshold=-22dB:ratio=3:attack=5:release=150:makeup=1.5,volume=${g}dB,
+aecho=0.8:0.75:45|95:0.16|0.08,adelay=$ms:all=1[vo$k];"$'\n'
+  VO_LABELS+="[vo$k]"; NVO=$((NVO+1)); NEXT_IN=$((NEXT_IN+1))
+done
+
+if [[ -n "$MUSIC" ]]; then
+  md=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$MUSIC")
+  m=$(lufs "$MUSIC" "$(awk -v a="$md" -v b="$TOTAL" 'BEGIN{print (a<b)?a:b}')" 0); g=$(gain_to "$MUSIC_LUFS" "$m" 24)
+  echo "  $MUSIC: ${m} LUFS -> gain ${g} dB"
+  INPUTS+=(-stream_loop -1 -i "$MUSIC")
+  FILTER+="[$NEXT_IN:a]atrim=0:$TOTAL,asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,
+volume=${g}dB,afade=t=in:d=0.4[mus];"$'\n'
+  NEXT_IN=$((NEXT_IN+1))
+fi
+
+if (( NVO > 0 )); then
+  if (( NVO == 1 )); then FILTER+="${VO_LABELS}apad,atrim=0:$TOTAL[vo];"$'\n'
+  else FILTER+="${VO_LABELS}amix=inputs=$NVO:normalize=0:duration=longest,apad,atrim=0:$TOTAL[vo];"$'\n'; fi
+  # duck the Veo sound and the music under the voice
+  FILTER+="[vo]asplit=3[vom][sc1][sc2];
+[sfx][sc1]sidechaincompress=threshold=0.02:ratio=4:attack=30:release=450[sfxd];"$'\n'
+  MIX_IN+=("[sfxd]" "[vom]")
+  if [[ -n "$MUSIC" ]]; then
+    FILTER+="[mus][sc2]sidechaincompress=threshold=0.02:ratio=5:attack=30:release=600[musd];"$'\n'
+    MIX_IN+=("[musd]")
+  else FILTER+="[sc2]anullsink;"$'\n'; fi
+else
+  MIX_IN+=("[sfx]"); [[ -n "$MUSIC" ]] && MIX_IN+=("[mus]")
+fi
+
+if (( ${#MIX_IN[@]} > 1 )); then
+  FILTER+="$(printf '%s' "${MIX_IN[@]}")amix=inputs=${#MIX_IN[@]}:normalize=0:duration=longest[mix];"$'\n'
+else FILTER+="${MIX_IN[0]}anull[mix];"$'\n'; fi
+FILTER+="[mix]acompressor=threshold=-24dB:ratio=2.5:attack=15:release=300:knee=6:makeup=2,
+loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000,
+afade=t=out:st=$(calc "$TOTAL-1.2"):d=1.2,apad,atrim=0:$TOTAL[aout]"
 
 ffmpeg -hide_banner -y \
   "${INPUTS[@]}" \
